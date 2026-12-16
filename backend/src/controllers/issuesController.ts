@@ -1,7 +1,26 @@
 import { Response, NextFunction } from 'express';
 import { pool } from '../config/database';
 import { AuthRequest } from '../middleware/auth';
-import { canAccessTeam } from '../utils/auth';
+import { canAccessTeam, accessibleTeams } from '../utils/auth';
+import { isTeam } from '../constants/teams';
+
+const VALID_PRIORITIES = ['high', 'medium', 'low'];
+const VALID_STATUSES = ['open', 'in_progress', 'solved'];
+
+// Resolves the owner a request asked for. `null` or an empty string means the
+// caller explicitly chose "unassigned". Returns false when the id does not
+// belong to a user.
+async function resolveOwner(ownerId: unknown): Promise<string | null | false> {
+  if (ownerId === null || ownerId === '') return null;
+  if (typeof ownerId !== 'string') return false;
+  try {
+    const found = await pool.query('SELECT id FROM users WHERE id = $1', [ownerId]);
+    return found.rows[0] ? found.rows[0].id : false;
+  } catch {
+    // A malformed UUID makes Postgres throw; treat it as an unknown user.
+    return false;
+  }
+}
 
 export async function getIssues(req: AuthRequest, res: Response, next: NextFunction): Promise<void> {
   try {
@@ -20,9 +39,14 @@ export async function getIssues(req: AuthRequest, res: Response, next: NextFunct
       }
       conditions.push(`i.team = $${paramCount++}`);
       values.push(team);
-    } else if (user.role !== 'admin' && user.role !== 'leadership' && user.team !== 'all') {
-      conditions.push(`i.team = $${paramCount++}`);
-      values.push(user.team);
+    } else {
+      // People who belong to more than one team see all of their teams, not
+      // only the primary one.
+      const teams = accessibleTeams(user.role, user.team, user.teams);
+      if (teams !== 'all') {
+        conditions.push(`i.team = ANY($${paramCount++}::text[])`);
+        values.push(teams);
+      }
     }
 
     if (status) {
@@ -61,11 +85,19 @@ export async function getIssues(req: AuthRequest, res: Response, next: NextFunct
 
 export async function createIssue(req: AuthRequest, res: Response, next: NextFunction): Promise<void> {
   try {
-    const { team, title, description, priority, status, owner_id } = req.body;
+    const { description, priority, status, owner_id } = req.body;
     const user = req.user!;
+    const title = typeof req.body.title === 'string' ? req.body.title.trim() : '';
+    // An issue filed without a team lands on the team of the person adding it.
+    const team = req.body.team || (isTeam(user.team) ? user.team : undefined);
 
     if (!team || !title) {
       res.status(400).json({ error: 'team and title are required' });
+      return;
+    }
+
+    if (!isTeam(team)) {
+      res.status(400).json({ error: 'Choose a valid team for this issue' });
       return;
     }
 
@@ -74,15 +106,20 @@ export async function createIssue(req: AuthRequest, res: Response, next: NextFun
       return;
     }
 
-    const validPriorities = ['high', 'medium', 'low'];
-    const validStatuses = ['open', 'in_progress', 'solved'];
-
-    if (priority && !validPriorities.includes(priority)) {
-      res.status(400).json({ error: `Priority must be one of: ${validPriorities.join(', ')}` });
+    if (priority && !VALID_PRIORITIES.includes(priority)) {
+      res.status(400).json({ error: `Priority must be one of: ${VALID_PRIORITIES.join(', ')}` });
       return;
     }
-    if (status && !validStatuses.includes(status)) {
-      res.status(400).json({ error: `Status must be one of: ${validStatuses.join(', ')}` });
+    if (status && !VALID_STATUSES.includes(status)) {
+      res.status(400).json({ error: `Status must be one of: ${VALID_STATUSES.join(', ')}` });
+      return;
+    }
+
+    // No owner sent: the issue belongs to the person adding it. An explicit
+    // null is a deliberate "unassigned" and is kept that way.
+    const owner = owner_id === undefined ? user.id : await resolveOwner(owner_id);
+    if (owner === false) {
+      res.status(400).json({ error: 'The selected owner no longer exists. Choose another owner.' });
       return;
     }
 
@@ -90,7 +127,7 @@ export async function createIssue(req: AuthRequest, res: Response, next: NextFun
       `INSERT INTO issues (team, title, description, priority, status, owner_id, created_by)
        VALUES ($1, $2, $3, $4, $5, $6, $7)
        RETURNING *`,
-      [team, title, description || null, priority || 'medium', status || 'open', owner_id || user.id, user.id]
+      [team, title, description || null, priority || 'medium', status || 'open', owner, user.id]
     );
 
     res.status(201).json(result.rows[0]);
@@ -102,7 +139,7 @@ export async function createIssue(req: AuthRequest, res: Response, next: NextFun
 export async function updateIssue(req: AuthRequest, res: Response, next: NextFunction): Promise<void> {
   try {
     const { id } = req.params;
-    const { title, description, priority, status, owner_id } = req.body;
+    const { title, description, priority, status, owner_id, team } = req.body;
     const user = req.user!;
 
     const existing = await pool.query('SELECT * FROM issues WHERE id = $1', [id]);
@@ -116,17 +153,69 @@ export async function updateIssue(req: AuthRequest, res: Response, next: NextFun
       return;
     }
 
+    // Only the fields that were sent are changed, so a field can be cleared
+    // (owner unassigned, description emptied) as well as replaced.
+    const sets: string[] = [];
+    const values: unknown[] = [];
+    const set = (column: string, value: unknown) => {
+      values.push(value);
+      sets.push(`${column} = $${values.length}`);
+    };
+
+    if (title !== undefined) {
+      const trimmed = typeof title === 'string' ? title.trim() : '';
+      if (!trimmed) {
+        res.status(400).json({ error: 'An issue needs a title' });
+        return;
+      }
+      set('title', trimmed);
+    }
+    if (description !== undefined) set('description', description || null);
+    if (priority !== undefined) {
+      if (!VALID_PRIORITIES.includes(priority)) {
+        res.status(400).json({ error: `Priority must be one of: ${VALID_PRIORITIES.join(', ')}` });
+        return;
+      }
+      set('priority', priority);
+    }
+    if (status !== undefined) {
+      if (!VALID_STATUSES.includes(status)) {
+        res.status(400).json({ error: `Status must be one of: ${VALID_STATUSES.join(', ')}` });
+        return;
+      }
+      set('status', status);
+    }
+    if (team !== undefined && team !== existing.rows[0].team) {
+      if (!isTeam(team)) {
+        res.status(400).json({ error: 'Choose a valid team for this issue' });
+        return;
+      }
+      if (!canAccessTeam(user.role, user.team, team, user.teams)) {
+        res.status(403).json({ error: 'Access to this team is not allowed' });
+        return;
+      }
+      set('team', team);
+    }
+    if (owner_id !== undefined) {
+      const owner = await resolveOwner(owner_id);
+      if (owner === false) {
+        res.status(400).json({ error: 'The selected owner no longer exists. Choose another owner.' });
+        return;
+      }
+      set('owner_id', owner);
+    }
+
+    if (sets.length === 0) {
+      res.json(existing.rows[0]);
+      return;
+    }
+
+    values.push(id);
     const result = await pool.query(
-      `UPDATE issues SET
-         title = COALESCE($1, title),
-         description = COALESCE($2, description),
-         priority = COALESCE($3, priority),
-         status = COALESCE($4, status),
-         owner_id = COALESCE($5, owner_id),
-         updated_at = NOW()
-       WHERE id = $6
+      `UPDATE issues SET ${sets.join(', ')}, updated_at = NOW()
+       WHERE id = $${values.length}
        RETURNING *`,
-      [title || null, description !== undefined ? description : null, priority || null, status || null, owner_id || null, id]
+      values
     );
 
     res.json(result.rows[0]);

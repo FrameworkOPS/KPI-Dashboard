@@ -4,6 +4,7 @@ import TeamFilter from '../components/TeamFilter'
 import { getTodosApi, createTodoApi, updateTodoApi, deleteTodoApi, getUsersRosterApi } from '../services/api'
 import { Todo, TeamType, RosterUser } from '../types'
 import { useAuthStore } from '../store/authStore'
+import { onDataChanged } from '../utils/teams'
 
 const fmtDate = (d: string) =>
   new Date(d + 'T00:00:00').toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' })
@@ -155,6 +156,8 @@ const Todos: React.FC = () => {
   }, [team])
 
   useEffect(() => { loadTodos() }, [loadTodos])
+  // Pick up to-dos added from the quick-add button without a page reload.
+  useEffect(() => onDataChanged('todo', loadTodos), [loadTodos])
   useEffect(() => { getUsersRosterApi().then((r) => setUsers(r.data)).catch(() => {}) }, [])
 
   const handleToggle = async (id: string, status: 'pending' | 'complete') => {

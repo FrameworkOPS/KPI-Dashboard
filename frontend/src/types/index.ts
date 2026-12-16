@@ -77,6 +77,11 @@ export interface Issue {
   status: 'open' | 'in_progress' | 'solved';
   owner_id: string | null;
   owner?: User;
+  // Flat name fields joined in by GET /issues.
+  owner_first_name?: string | null;
+  owner_last_name?: string | null;
+  creator_first_name?: string | null;
+  creator_last_name?: string | null;
   created_by: string;
   created_at: string;
   vote_count: number;
