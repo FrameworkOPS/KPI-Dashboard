@@ -941,7 +941,8 @@ async function tool_create_issue(input: any, userId: string | null): Promise<any
   const r = await pool.query(
     `INSERT INTO issues (team, title, description, priority, owner_id, created_by)
      VALUES ($1,$2,$3,$4,$5,$6) RETURNING id, title, team, priority, status`,
-    [team, title, description || null, priority || 'medium', owner_id || null, userId],
+    // No owner given: the issue belongs to the person who asked Sky to add it.
+    [team, title, description || null, priority || 'medium', owner_id || userId, userId],
   );
   return { ok: true, created: r.rows[0] };
 }

@@ -65,7 +65,7 @@ const RockModal: React.FC<RockModalProps> = ({ rock, users, teams, onClose, onSa
       onSave()
       onClose()
     } catch (e: any) {
-      setError(e.response?.data?.message || e.message)
+      setError(e.response?.data?.error || e.message)
     } finally {
       setSaving(false)
     }
